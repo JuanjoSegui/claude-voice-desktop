@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Read", "Glob", "Grep", "WebSearch", "WebFetch",
+      "Edit(~/.config/quickshell/**)", "Write(~/.config/quickshell/**)",
+      "Edit(~/.config/niri/**)", "Write(~/.config/niri/**)",
+      "Bash(niri msg *)", "Bash(niri validate*)",
+      "Bash(wpctl *)", "Bash(brightnessctl *)", "Bash(playerctl *)",
+      "Bash(qs ipc *)", "Bash(~/.local/bin/qs ipc *)",
+      "Bash(upower *)", "Bash(curl -s *)", "Bash(date*)", "Bash(ls *)", "Bash(du *)", "Bash(cat *)",
+      "Bash(grep *)", "Bash(cp *)", "Bash(mkdir *)", "Bash(pgrep *)",
+      "Bash(rm *)", "Bash(rmdir *)", "Bash(mv *)", "Bash(gio trash *)",
+      "Bash(pkill *)", "Bash(kill *)",
+      "Bash(systemctl suspend*)", "Bash(systemctl poweroff*)", "Bash(systemctl reboot*)", "Bash(loginctl lock-session*)"
+    ],
+    "deny": [
+      "Bash(sudo *)", "Bash(su *)", "Bash(dd *)", "Bash(mkfs*)", "Bash(shred *)", "Bash(apt*)",
+      "Bash(rm -rf /*)", "Bash(rm -rf ~)", "Bash(rm -rf ~/)", "Bash(rm -rf $HOME*)"
+    ]
+  }
+}

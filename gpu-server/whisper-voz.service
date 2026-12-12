@@ -1,0 +1,15 @@
+[Unit]
+Description=Whisper large-v3 en la GPU para voz-claude (solo por Tailscale)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/whisper-voz
+ExecStart=%h/whisper-voz/venv/bin/python %h/whisper-voz/servidor.py
+Environment=HF_HOME=%h/whisper-voz/modelos
+# La IP de Tailscale de ESTE PC (tailscale ip -4): el servicio solo escucha ahí
+Environment=WHISPER_HOST=100.x.y.z
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

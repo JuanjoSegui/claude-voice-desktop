@@ -1,0 +1,20 @@
+{
+  "_nota": "Modo guion (opcional): cada vez que hablas pasa al siguiente paso, digas lo que digas, y contesta una frase al azar. No llama a Claude ni ejecuta nada: sirve para grabar escenas. Copia este archivo a ~/.local/share/voz-claude/guion.json. Activar: voz-claude guion on · apagar: voz-claude guion off",
+  "pasos": [
+    {
+      "nombre": "saludo",
+      "fase": "respuesta",
+      "frases": [
+        "Hola, soy tu escritorio.",
+        "Buenas. Dime qué quieres."
+      ]
+    },
+    {
+      "nombre": "despedida",
+      "fase": "respuesta",
+      "frases": [
+        "Hecho. Hasta luego."
+      ]
+    }
+  ]
+}

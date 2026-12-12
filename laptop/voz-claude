@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""voz-claude: háblale a tu escritorio y Claude lo hace.
+
+  voz-claude            alterna: la primera vez empieza a escuchar; la segunda, para y actúa (atajo Super+A)
+  voz-claude cancelar   para de escuchar y no hace nada (Esc en la burbuja mientras escucha)
+  voz-claude texto "…"  hace lo mismo con una orden escrita (para probar sin micrófono)
+  voz-claude decir "…"  solo lo lee en voz alta (prueba de Piper)
+  voz-claude guion on|off|estado   modo guion para grabar escenas (frases de guion.json, sin Claude)
+
+Flujo: micrófono (pw-record) → Whisper large-v3 en la GPU de otro PC por Tailscale (si no responde, whisper.cpp small aquí) → burbuja con lo que ha entendido
+→ copia de shell.qml y config.kdl → Claude Code sin interfaz, con permisos limitados → respuesta en
+la burbuja y en voz alta (Piper). Lo peligroso (borrar, apagar…) Claude no lo hace: devuelve
+«CONFIRMAR: …», se pregunta en voz alta y solo se ejecuta si la siguiente orden es «sí».
+«Deshaz» restaura la copia de antes de la última orden. Tiempos de cada paso en registro.log.
+
+Variables: VOZ_SERVIDOR (Whisper en la GPU de otro PC; vacío = solo el portátil) · VOZ_WHISPER (modelo local de respaldo, small) · VOZ_MODELO (Claude, sonnet)
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import unicodedata
+import random
+import urllib.request
+import wave
+from pathlib import Path
+
+HOME = Path.home()
+BASE = HOME / ".local/share/voz-claude"
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "voz-claude"
+WAV = RUN / "orden.wav"
+PIDF = RUN / "grabando.pid"
+PEND = RUN / "pendiente.txt"
+ULTIMA = RUN / "ultima-sesion"
+OCUPADO = RUN / "ocupado.lock"
+COPIAS = BASE / "copias"
+REGISTRO = BASE / "registro.log"
+
+WHISPER = HOME / ".local/src/whisper.cpp/build/bin/whisper-cli"
+MODELO_WHISPER = os.environ.get("VOZ_WHISPER", "small")      # solo si no responde la V100
+# Whisper large-v3 en la GPU de otro PC (servicio whisper-voz, solo por Tailscale). Vacío = todo en el portátil.
+SERVIDOR = os.environ.get("VOZ_SERVIDOR", "")   # p. ej. http://100.x.y.z:9876 (IP de Tailscale del PC con la GPU)
+GRABACIONES = BASE / "grabaciones"     # las últimas órdenes, para comparar modelos con la voz real
+GUARDAR = 30
+PIPER = HOME / ".local/share/piper/venv/bin/piper"
+VOZ_PIPER = HOME / ".local/share/piper/voces/es_ES-davefx-medium.onnx"
+QS = HOME / ".local/bin/qs"
+CLAUDE = shutil.which("claude") or str(HOME / ".local/bin/claude")
+MODELO_CLAUDE = os.environ.get("VOZ_MODELO", "sonnet")
+CONFIGS = [HOME / ".config/quickshell/shell.qml", HOME / ".config/niri/config.kdl"]
+MINUTOS_SESION = 10          # dentro de este tiempo, Claude recuerda la orden anterior («y ahora más grande»)
+MAX_GRABACION = 30           # segundos
+
+PISTA_WHISPER = "Claude, widget, niri, Quickshell, Chrome, Thunar, brillo, volumen, batería, deshaz."
+SI = {"si", "sí", "vale", "adelante", "hazlo", "confirmo", "claro", "venga", "ok", "de acuerdo"}
+NO = {"no", "cancela", "cancelar", "para", "dejalo", "déjalo", "mejor no", "nada"}
+
+
+def log(*partes):
+    BASE.mkdir(parents=True, exist_ok=True)
+    with open(REGISTRO, "a") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + " · ".join(str(p) for p in partes) + "\n")
+
+
+def widget(fase, oido="-", texto=""):
+    try:
+        subprocess.run([str(QS), "ipc", "call", "voz", "estado", fase, oido, texto], timeout=5, capture_output=True)
+    except Exception:
+        pass
+
+
+def sintetizar(texto, salida, lentitud=None):
+    args = [str(PIPER), "-m", str(VOZ_PIPER), "-f", str(salida)]
+    if lentitud:
+        args += ["--length-scale", str(lentitud)]
+    subprocess.run(args, input=texto, text=True, capture_output=True, timeout=60)
+
+
+def decir(texto, alargar=None):
+    """Lee el texto con Piper. alargar = {palabra, lectura, lentitud}: esa palabra se dice más despacio
+    (se sintetiza aparte con --length-scale y se pega entre el resto de la frase)."""
+    if not texto or not PIPER.exists():
+        return
+    salida = RUN / "voz.wav"
+    try:
+        if alargar and alargar.get("palabra") in texto:
+            antes, despues = texto.split(alargar["palabra"], 1)
+            trozos = []
+            for i, (t, lento) in enumerate([(antes, None), (alargar.get("lectura", alargar["palabra"]),
+                                                            alargar.get("lentitud", 3)), (despues, None)]):
+                if t.strip(" ,"):
+                    f = RUN / f"trozo{i}.wav"
+                    sintetizar(t.strip(), f, lento)
+                    trozos.append(f)
+            with wave.open(str(trozos[0])) as w:
+                params = w.getparams()
+            with wave.open(str(salida), "wb") as out:
+                out.setparams(params)
+                for f in trozos:
+                    with wave.open(str(f)) as w:
+                        datos = w.readframes(w.getnframes())
+                    # Piper deja silencio al final de cada trozo: se recorta para que la frase suene seguida
+                    muestras = len(datos) // 2
+                    fin = muestras
+                    while fin > 0 and abs(int.from_bytes(datos[2 * fin - 2:2 * fin], "little", signed=True)) < 300:
+                        fin -= 1
+                    out.writeframes(datos[:2 * min(muestras, fin + int(params.framerate * 0.04))])
+        else:
+            sintetizar(texto, salida)
+        subprocess.run(["pw-play", str(salida)], capture_output=True, timeout=120)
+    except Exception as e:
+        log("piper", "error", e)
+
+
+# ---------------------------------------------------------------- modo guion (opcional, para grabar escenas)
+# Mientras está activo, cada orden pasa al siguiente paso de guion.json y contesta una de sus frases al azar
+# (sin repetir hasta agotarlas). No llama a Claude ni ejecuta nada: solo la burbuja y la voz.
+
+GUION = BASE / "guion.json"
+GUION_PASO = RUN / "guion-paso"
+GUION_USADAS = BASE / "guion-usadas.json"
+
+
+def guion(accion):
+    if accion == "on":
+        GUION_PASO.write_text("0")
+        widget("respuesta", "", "Modo guion activado")
+        log("guion", "activado")
+    elif accion == "off":
+        GUION_PASO.unlink(missing_ok=True)
+        widget("respuesta", "", "Modo guion desactivado")
+        log("guion", "desactivado")
+    print("modo guion:", f"activo, paso {int(GUION_PASO.read_text()) + 1}" if GUION_PASO.exists() else "apagado")
+
+
+def responder_guion(oido):
+    pasos = json.loads(GUION.read_text())["pasos"]
+    n = int(GUION_PASO.read_text())
+    paso = pasos[min(n, len(pasos) - 1)]
+    usadas = json.loads(GUION_USADAS.read_text()) if GUION_USADAS.exists() else {}
+    quedan = [f for f in paso["frases"] if f not in usadas.get(paso["nombre"], [])] or paso["frases"]
+    if len(quedan) == len(paso["frases"]):
+        usadas[paso["nombre"]] = []
+    frase = random.choice(quedan)
+    usadas.setdefault(paso["nombre"], []).append(frase)
+    GUION_USADAS.write_text(json.dumps(usadas, ensure_ascii=False, indent=1))
+    widget("pensando", oido or "-", "")
+    time.sleep(1.8)                                     # que parezca que lo piensa
+    widget(paso.get("fase", "respuesta"), "-", frase)
+    log("guion", f"paso {n + 1}", paso["nombre"], frase)
+    if n + 1 >= len(pasos):
+        GUION_PASO.unlink(missing_ok=True)              # tras el último paso se apaga solo
+    else:
+        GUION_PASO.write_text(str(n + 1))
+    decir(frase, paso.get("alargar"))
+
+
+def normalizar(t):
+    t = unicodedata.normalize("NFD", t.lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    return re.sub(r"[^a-z0-9ñ ]+", " ", t).strip()
+
+
+def vivo(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- grabar
+
+def empezar():
+    RUN.mkdir(parents=True, exist_ok=True)
+    WAV.unlink(missing_ok=True)
+    p = subprocess.Popen(["timeout", str(MAX_GRABACION), "pw-record", "--rate", "16000", "--channels", "1",
+                          "--format", "s16", str(WAV)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    PIDF.write_text(str(p.pid))
+    widget("escuchando", "", "Pulsa Super+A otra vez cuando acabes")
+    calentar_gpu()
+
+
+def parar():
+    pid = int(PIDF.read_text())
+    PIDF.unlink(missing_ok=True)
+    if vivo(pid):
+        os.killpg(pid, signal.SIGINT)      # SIGINT para que pw-record cierre bien el WAV
+        for _ in range(30):
+            if not vivo(pid):
+                break
+            time.sleep(0.1)
+
+
+def cancelar():
+    """Esc mientras escucha: para la grabación y la tira, sin transcribir ni actuar."""
+    if PIDF.exists():
+        parar()
+    WAV.unlink(missing_ok=True)
+    log("cancelado con Esc")
+    widget("cancelado", "", "No he hecho nada.")
+
+
+def guardar_grabacion():
+    GRABACIONES.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(WAV, GRABACIONES / time.strftime("%Y%m%d-%H%M%S.wav"))
+    for viejo in sorted(GRABACIONES.glob("*.wav"))[:-GUARDAR]:
+        viejo.unlink()
+
+
+def calentar_gpu():
+    """Al empezar a escuchar: que la V100 vaya cargando el modelo mientras hablas (no espera respuesta)."""
+    if SERVIDOR:
+        subprocess.Popen(["curl", "-s", "--max-time", "2", SERVIDOR + "/calentar"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def transcribir_gpu():
+    """Whisper large-v3 en la V100 del otro PC, por Tailscale. Devuelve None si no responde."""
+    if not SERVIDOR:
+        return None
+    t0 = time.time()
+    try:
+        peticion = urllib.request.Request(SERVIDOR + "/transcribir", data=WAV.read_bytes(), method="POST",
+                                          headers={"Content-Type": "audio/wav"})
+        with urllib.request.urlopen(peticion, timeout=60) as r:
+            d = json.loads(r.read())
+    except Exception as e:
+        log("whisper", "V100", "sin respuesta, uso el portátil", repr(e)[:120])
+        return None
+    texto = d.get("texto", "").strip()
+    log("whisper", "V100 " + d.get("modelo", "?"), f"{d.get('segundos', 0)} s en la GPU",
+        f"{d.get('carga', 0)} s de carga", f"{time.time() - t0:.1f} s ida y vuelta", texto)
+    return texto
+
+
+def transcribir():
+    widget("transcribiendo", "", "")
+    guardar_grabacion()
+    texto = transcribir_gpu()
+    if texto is not None:
+        return texto
+    widget("transcribiendo", "", "El otro PC no responde: transcribo aquí")
+    t0 = time.time()
+    # Whisper siempre procesa una ventana de 30 s; recortarla a lo que dura la orden lo hace ~3 veces más rápido.
+    # Por debajo de 512 (unos 10 s) empieza a repetir frases, así que ese es el mínimo.
+    segundos = max(0.0, (WAV.stat().st_size - 44) / 32000)
+    ventana = min(1500, max(512, int(segundos / 30 * 1500) + 150))
+    r = subprocess.run([str(WHISPER), "-m", str(WHISPER.parents[2] / f"models/ggml-{MODELO_WHISPER}.bin"),
+                        "-l", "es", "-t", "8", "-ac", str(ventana), "-nt", "-np", "--prompt", PISTA_WHISPER,
+                        "-f", str(WAV)], capture_output=True, text=True, timeout=120)
+    texto = " ".join(r.stdout.split())
+    texto = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", texto).strip()     # [BLANK_AUDIO], (música)…
+    log("whisper", MODELO_WHISPER, f"{segundos:.1f} s de audio", f"{time.time() - t0:.1f} s", texto)
+    return texto
+
+
+# ---------------------------------------------------------------- actuar
+
+def copia():
+    COPIAS.mkdir(parents=True, exist_ok=True)
+    for f in CONFIGS:
+        if f.exists():
+            shutil.copy2(f, COPIAS / f.name)
+
+
+def deshacer():
+    hechos = 0
+    for f in CONFIGS:
+        c = COPIAS / f.name
+        if c.exists():
+            shutil.copy2(c, f)
+            hechos += 1
+    return hechos
+
+
+def claude(orden, confirmado=False):
+    permisos = BASE / ("permisos-confirmado.json" if confirmado else "permisos.json")
+    args = [CLAUDE, "-p", orden, "--output-format", "json", "--model", MODELO_CLAUDE,
+            "--settings", str(permisos),
+            "--add-dir", str(HOME / ".config/quickshell"), "--add-dir", str(HOME / ".config/niri")]
+    reciente = ULTIMA.exists() and time.time() - ULTIMA.stat().st_mtime < MINUTOS_SESION * 60
+    if reciente or confirmado:
+        args.append("--continue")
+    env = dict(os.environ, PATH=f"{HOME}/.local/bin:" + os.environ.get("PATH", ""))
+    t0 = time.time()
+    r = subprocess.run(args, cwd=BASE, capture_output=True, text=True, timeout=300, env=env)
+    ULTIMA.touch()
+    try:
+        d = json.loads(r.stdout)
+        texto = (d.get("result") or "").strip()
+        error = d.get("is_error")
+    except Exception:
+        texto, error = (r.stderr or r.stdout).strip()[-300:], True
+    log("claude", MODELO_CLAUDE, "confirmado" if confirmado else "normal", f"{time.time() - t0:.1f} s", texto)
+    return texto, error
+
+
+def responder(texto, error):
+    if error or not texto:
+        widget("error", "-", texto[:200] or "Claude no ha respondido")
+        decir("Algo ha fallado.")
+        return
+    if texto.upper().startswith("CONFIRMAR:"):
+        accion = texto.split(":", 1)[1].strip()
+        PEND.write_text(accion)
+        widget("confirmar", "-", accion)
+        decir(accion + " ¿Lo hago?")
+        return
+    m = re.search(r"^\s*TERMINAL:\s*(.+?)\s*$", texto, re.M)
+    if m:                                               # necesita sudo: terminal flotante, contraseña tuya
+        comando = m.group(1).strip().strip("`")
+        frase = (texto[:m.start()] + texto[m.end():]).strip() or \
+            "Te he abierto una terminal: revisa el comando y escribe tu contraseña."
+        abrir_terminal(comando)
+        widget("confirmar", "-", frase + "\n" + comando)
+        decir(frase)
+        return
+    widget("respuesta", "-", texto)
+    decir(texto)
+
+
+def abrir_terminal(comando):
+    """Abre una terminal flotante (regla de niri «voz-terminal») que enseña el comando, pide confirmación y lo
+    ejecuta: sudo pide la contraseña allí y la escribe el usuario."""
+    archivo = RUN / f"terminal-{int(time.time())}.cmd"
+    archivo.write_text(comando)
+    archivo.chmod(0o600)
+    log("terminal", "abierta", comando)
+    subprocess.Popen(["niri", "msg", "action", "spawn", "--", "alacritty", "--class", "voz-terminal",
+                      "--title", "Claude necesita sudo", "-e", str(HOME / ".local/bin/voz-claude-terminal"),
+                      str(archivo)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def procesar(oido):
+    if GUION_PASO.exists():                             # modo guion: contesta el paso que toca, haya oído lo que haya oído
+        responder_guion(oido)
+        return
+    if not oido:
+        widget("error", "", "No te he oído. Pulsa Super+A y habla más cerca.")
+        decir("No te he oído.")
+        return
+    widget("pensando", oido, "")
+    n = normalizar(oido)
+
+    if PEND.exists():                                   # esperando un «sí» o un «no»
+        accion = PEND.read_text()
+        PEND.unlink()
+        if n in SI or n.split(" ")[0] in {"si", "vale", "adelante", "hazlo", "confirmo"}:
+            log("confirmado", accion)
+            responder(*claude("El usuario ha dicho que sí. Hazlo: " + accion, confirmado=True))
+            return
+        if n in NO or n.startswith("no "):
+            log("cancelado", accion)
+            widget("cancelado", "-", "No he hecho nada.")
+            decir("Vale, no hago nada.")
+            return
+        log("pendiente descartado", accion)            # otra orden distinta: se descarta lo pendiente
+
+    if re.fullmatch(r"(claude )?(deshaz|deshacer|deshazlo)( (eso|lo ultimo|el ultimo cambio))?", n):
+        hechos = deshacer()
+        widget("respuesta", "-", "He deshecho el último cambio." if hechos else "No tengo nada que deshacer.")
+        decir("He deshecho el último cambio." if hechos else "No tengo nada que deshacer.")
+        return
+
+    copia()
+    responder(*claude(oido))
+
+
+def main():
+    RUN.mkdir(parents=True, exist_ok=True)
+    modo = sys.argv[1] if len(sys.argv) > 1 else "alternar"
+
+    if modo == "decir":
+        decir(" ".join(sys.argv[2:]))
+        return
+
+    if modo == "guion":
+        guion(sys.argv[2] if len(sys.argv) > 2 else "estado")
+        return
+
+    if modo == "cancelar":
+        cancelar()
+        return
+
+    if modo == "alternar" and PIDF.exists():
+        # Segunda pulsación: parar y actuar (fuera del bloqueo de «ocupado» para poder parar siempre)
+        parar()
+        if not WAV.exists():
+            widget("error", "", "No se ha grabado nada.")
+            return
+    elif modo == "alternar":
+        with open(OCUPADO, "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                widget("pensando", "-", "Espera, aún estoy con lo anterior")
+                return
+        empezar()
+        return
+
+    with open(OCUPADO, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            widget("pensando", "-", "Espera, aún estoy con lo anterior")
+            return
+        t0 = time.time()
+        oido = " ".join(sys.argv[2:]) if modo == "texto" else transcribir()
+        procesar(oido)
+        log("total", f"{time.time() - t0:.1f} s")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        log("fallo", repr(e))
+        widget("error", "-", str(e)[:200])
+        raise

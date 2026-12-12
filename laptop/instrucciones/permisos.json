@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Read", "Glob", "Grep", "WebSearch", "WebFetch",
+      "Edit(~/.config/quickshell/**)", "Write(~/.config/quickshell/**)",
+      "Edit(~/.config/niri/**)", "Write(~/.config/niri/**)",
+      "Bash(niri msg *)", "Bash(niri validate*)",
+      "Bash(wpctl *)", "Bash(brightnessctl *)", "Bash(playerctl *)",
+      "Bash(qs ipc *)", "Bash(~/.local/bin/qs ipc *)",
+      "Bash(upower *)", "Bash(nmcli -t *)", "Bash(nmcli device status*)", "Bash(nmcli connection show*)",
+      "Bash(curl -s *)", "Bash(date*)", "Bash(ls *)", "Bash(du *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)",
+      "Bash(grep *)", "Bash(wc *)", "Bash(cp *)", "Bash(mkdir *)", "Bash(pgrep *)", "Bash(xdg-mime query *)"
+    ],
+    "deny": [
+      "Bash(sudo *)", "Bash(su *)", "Bash(rm *)", "Bash(rmdir *)", "Bash(mv *)", "Bash(dd *)", "Bash(mkfs*)",
+      "Bash(shred *)", "Bash(chmod *)", "Bash(chown *)",
+      "Bash(systemctl *)", "Bash(loginctl *)", "Bash(shutdown*)", "Bash(reboot*)", "Bash(poweroff*)",
+      "Bash(apt*)", "Bash(pkill *)", "Bash(kill *)", "Bash(niri msg action quit*)"
+    ]
+  }
+}

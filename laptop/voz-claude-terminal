@@ -1,0 +1,52 @@
+#!/bin/bash
+# Terminal de voz-claude para lo que necesita sudo: enseña el comando que preparó Claude, pide confirmación
+# y lo ejecuta; sudo pide la contraseña aquí, la escribes tú (Claude no la ve). Al acabar avisa en la burbuja y en voz.
+#   voz-claude-terminal <archivo con el comando>
+# La abre voz-claude en una ventana flotante (alacritty --class voz-terminal).
+
+ARCHIVO="$1"
+CMD="$(cat "$ARCHIVO" 2>/dev/null)"
+rm -f "$ARCHIVO"
+QS="$HOME/.local/bin/qs"
+VOZ="$HOME/.local/bin/voz-claude"
+
+dorado=$'\e[1;33m'; verde=$'\e[1;32m'; rojo=$'\e[1;31m'; gris=$'\e[2m'; fin=$'\e[0m'
+
+if [ -z "$CMD" ]; then
+    echo "${rojo}No hay ningún comando que ejecutar.${fin}"; sleep 3; exit 1
+fi
+
+clear
+echo
+echo "  ${dorado}Claude quiere ejecutar esto con sudo:${fin}"
+echo
+echo "    $CMD"
+echo
+read -r -p "  ¿Lo ejecuto? [s/N] " resp
+case "$resp" in
+    s|S|si|sí|Si|Sí|y|Y) ;;
+    *)
+        echo; echo "  ${gris}No he ejecutado nada.${fin}"
+        echo "[$(date '+%F %T')] terminal · cancelada por el usuario · $CMD" >> "$HOME/.local/share/voz-claude/registro.log"
+        "$QS" ipc call voz estado cancelado "-" "No he ejecutado nada." >/dev/null 2>&1
+        "$VOZ" decir "Vale, no lo ejecuto." &
+        sleep 2; exit 0 ;;
+esac
+
+echo
+"$QS" ipc call voz estado pensando "-" "Ejecutando en la terminal…" >/dev/null 2>&1
+bash -c "$CMD"
+estado=$?
+echo
+if [ $estado -eq 0 ]; then
+    echo "  ${verde}Hecho.${fin}"
+    "$QS" ipc call voz estado respuesta "-" "Hecho: ha terminado bien." >/dev/null 2>&1
+    "$VOZ" decir "Hecho." &
+else
+    echo "  ${rojo}Ha fallado (código $estado). Mira el mensaje de arriba.${fin}"
+    "$QS" ipc call voz estado error "-" "La terminal ha fallado (código $estado)." >/dev/null 2>&1
+    "$VOZ" decir "Ha fallado. Mira la terminal." &
+fi
+echo "[$(date '+%F %T')] terminal · código $estado · $CMD" >> "$HOME/.local/share/voz-claude/registro.log"
+echo
+read -r -p "  ${gris}Pulsa Intro para cerrar${fin} "
